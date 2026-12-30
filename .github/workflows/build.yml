@@ -1,0 +1,132 @@
+name: Build cloudflared for RISC-V
+
+on:
+  schedule:
+    - cron: "0 0 1 * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Rebuild even if this version is already released"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  packages: write
+
+concurrency: build
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check for a new cloudflared release
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          version=$(gh api repos/cloudflare/cloudflared/releases/latest --jq .tag_name)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [ "$FORCE" != "true" ] && gh release view "$version" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "cloudflared $version is already released, nothing to do"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Building cloudflared $version"
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check out cloudflared
+        if: steps.check.outputs.build == 'true'
+        uses: actions/checkout@v7
+        with:
+          repository: cloudflare/cloudflared
+          ref: ${{ steps.check.outputs.version }}
+          path: cloudflared
+          persist-credentials: false
+
+      - name: Apply patches
+        if: steps.check.outputs.build == 'true'
+        run: |
+          shopt -s nullglob
+          for patch in patches/*.patch; do
+            echo "Applying $patch"
+            git -C cloudflared apply "$GITHUB_WORKSPACE/$patch"
+          done
+
+      - name: Set up Go
+        if: steps.check.outputs.build == 'true'
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: cloudflared/go.mod
+          cache-dependency-path: cloudflared/go.sum
+
+      - name: Apply upstream Go patches
+        if: steps.check.outputs.build == 'true'
+        run: |
+          shopt -s nullglob
+          go_version=$(go version | awk '{print $3}' | sed 's/^go//')
+          for patch in cloudflared/.ci/patches/go-"$go_version"-*.patch; do
+            echo "Applying $patch"
+            git -C "$(go env GOROOT)" apply "$GITHUB_WORKSPACE/$patch"
+          done
+
+      - name: Build binary and container binaries
+        if: steps.check.outputs.build == 'true'
+        env:
+          CGO_ENABLED: "0"
+          GOOS: linux
+          GOTOOLCHAIN: local
+          PACKAGE_MANAGER: ForkPrince/cloudflared-riscv
+          VERSION: ${{ steps.check.outputs.version }}
+        run: |
+          mkdir -p dist
+          GOARCH=riscv64 make -C cloudflared cloudflared
+          mv cloudflared/cloudflared dist/cloudflared-linux-riscv64
+          for arch in amd64 arm64 riscv64; do
+            GOARCH=$arch CONTAINER_BUILD=1 make -C cloudflared cloudflared
+            mv cloudflared/cloudflared cloudflared-container-$arch
+          done
+          file dist/cloudflared-linux-riscv64 | grep -q "RISC-V"
+          file cloudflared-container-riscv64 | grep -q "RISC-V"
+          file cloudflared-container-amd64 | grep -q "x86-64"
+          file cloudflared-container-arm64 | grep -q "ARM aarch64"
+          cd dist && sha256sum cloudflared-linux-riscv64 > checksums.txt
+
+      - name: Log in to GHCR
+        if: steps.check.outputs.build == 'true'
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        if: steps.check.outputs.build == 'true'
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build and push container image
+        if: steps.check.outputs.build == 'true'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64,linux/riscv64
+          push: true
+          tags: |
+            ghcr.io/forkprince/cloudflared-riscv:latest
+            ghcr.io/forkprince/cloudflared-riscv:${{ steps.check.outputs.version }}
+
+      - name: Publish release
+        if: steps.check.outputs.build == 'true'
+        uses: Twint-Studio/automatic-release@main
+        with:
+          repo_token: ${{ secrets.GITHUB_TOKEN }}
+          tag: ${{ steps.check.outputs.version }}
+          generate_release_notes: false
+          body: |
+            Unofficial RISC-V (riscv64) build of [cloudflared ${{ steps.check.outputs.version }}](https://github.com/cloudflare/cloudflared/releases/tag/${{ steps.check.outputs.version }}).
+
+            Container image (amd64, arm64 and riscv64): `docker pull ghcr.io/forkprince/cloudflared-riscv:${{ steps.check.outputs.version }}`
+          files: dist/*
